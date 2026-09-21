@@ -538,6 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Settings.donutMode {
             button.attributedTitle = NSAttributedString()
             button.image = donutImage(segs: segs)
+            debugLog("DONUT heads=\(segs.map { $0.head }.joined(separator: ",")) remaining=\(segs.map { String($0.remaining) }.joined(separator: ",")) mode=\(Settings.mode)")
         } else {
             button.image = nil
             let attr = NSMutableAttributedString()
@@ -669,9 +670,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for (i, seg) in segs.enumerated() {
                 let cw = cellWidths[i]
                 let rect = NSRect(x: x + (cw - d) / 2, y: captionSpace, width: d, height: d)
+                // Base ring in the health color (dim), so an empty meter never looks broken.
                 let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.25, dy: 1.25))
                 ring.lineWidth = 2.5
-                NSColor.labelColor.withAlphaComponent(0.25).setStroke()
+                Settings.color(forRemaining: seg.remaining).withAlphaComponent(0.3).setStroke()
                 ring.stroke()
                 // Arc length follows the display mode; color always tracks % remaining.
                 let frac = Settings.mode == "used"
