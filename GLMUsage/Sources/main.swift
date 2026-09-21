@@ -677,7 +677,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let frac = Settings.mode == "used"
                     ? Double(100 - seg.remaining) / 100
                     : Double(seg.remaining) / 100
-                if frac > 0.01 {
+                if frac > 0.995 {
+                    // A full 360° appendArc collapses to zero length — stroke an oval instead.
+                    let full = NSBezierPath(ovalIn: rect.insetBy(dx: 1.25, dy: 1.25))
+                    full.lineWidth = 2.5
+                    Settings.color(forRemaining: seg.remaining).setStroke()
+                    full.stroke()
+                } else if frac > 0.01 {
                     let arc = NSBezierPath()
                     let center = NSPoint(x: rect.midX, y: rect.midY)
                     let r = rect.width / 2 - 1.25
