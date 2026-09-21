@@ -689,8 +689,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let arc = NSBezierPath()
                     let center = NSPoint(x: rect.midX, y: rect.midY)
                     let r = rect.width / 2 - 1.25
+                    // Clockwise fill from 12 o'clock: decreasing angle in AppKit coords.
                     arc.appendArc(withCenter: center, radius: r, startAngle: 90,
-                                  endAngle: 90 + 360 * frac, clockwise: true)
+                                  endAngle: 90 - 360 * frac, clockwise: true)
                     arc.lineWidth = 2.5
                     arc.lineCapStyle = .round
                     Settings.color(forRemaining: seg.remaining).setStroke()
