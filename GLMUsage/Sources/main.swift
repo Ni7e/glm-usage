@@ -1,6 +1,7 @@
 // GLMUsage — macOS menu bar tracker for the GLM Coding Plan quota.
-// Shows the 5-hour rolling window and the weekly window as remaining %
-// (drains 100 -> 0), with threshold colors, reset times, and a settings window.
+// Shows the 5-hour rolling window and the weekly window as donut rings
+// (ring fill follows remaining or used %), with reset countdown captions,
+// threshold colors, and a settings window.
 // The API key is resolved at runtime from ZCode's local config and never
 // written anywhere by this app.
 
@@ -228,9 +229,9 @@ enum Settings {
             "mode": "remaining",
             "warnThreshold": 67,
             "critThreshold": 34,
+            "paceWarn": 100,
+            "paceCrit": 200,
             "refreshInterval": 60,
-            "showResetTimes": true,
-            "donutMode": false,
         ])
     }
 
@@ -250,19 +251,224 @@ enum Settings {
         get { max(60, d.integer(forKey: "refreshInterval")) }
         set { d.set(max(60, newValue), forKey: "refreshInterval") }
     }
-    static var showResetTimes: Bool {
-        get { d.bool(forKey: "showResetTimes") }
-        set { d.set(newValue, forKey: "showResetTimes") }
+    // Weekly pace multipliers: green ends at paceWarn % of the expected pace,
+    // red starts past paceCrit % (100% = exactly on pace).
+    static var paceWarn: Int {
+        get { d.integer(forKey: "paceWarn") }
+        set { d.set(min(max(newValue, 50), 150), forKey: "paceWarn") }
     }
-    static var donutMode: Bool {
-        get { d.bool(forKey: "donutMode") }
-        set { d.set(newValue, forKey: "donutMode") }
+    static var paceCrit: Int {
+        get { d.integer(forKey: "paceCrit") }
+        set { d.set(min(max(newValue, 100), 300), forKey: "paceCrit") }
     }
 
     static func color(forRemaining pct: Int) -> NSColor {
         if pct <= critThreshold { return .systemRed }
         if pct <= warnThreshold { return .systemOrange }
         return .systemGreen
+    }
+
+    // Whole days (min 1, max 7) elapsed since the weekly window started,
+    // counted from its reset time minus 7 days.
+    static func elapsedWholeDays(weeklyReset: Date?, now: Date = Date()) -> Int? {
+        guard let reset = weeklyReset else { return nil }
+        let weekStart = reset.addingTimeInterval(-7 * 86_400)
+        let days = now.timeIntervalSince(weekStart) / 86_400
+        return min(7, max(1, Int(days.rounded(.up))))
+    }
+
+    static func pacePercent(usedPct: Int, weeklyReset: Date?) -> Int? {
+        guard let days = elapsedWholeDays(weeklyReset: weeklyReset) else { return nil }
+        let expected = Double(days) / 7 * 100
+        return Int((Double(usedPct) / expected * 100).rounded())
+    }
+
+    static func paceColor(usedPct: Int, weeklyReset: Date?) -> NSColor {
+        guard let pace = pacePercent(usedPct: usedPct, weeklyReset: weeklyReset) else {
+            return color(forRemaining: 100 - usedPct)   // no reset info: old behavior
+        }
+        if pace > paceCrit { return .systemRed }
+        if pace > paceWarn { return .systemOrange }
+        return .systemGreen
+    }
+}
+
+// MARK: - Dual-knob threshold slider
+// One track, two knobs: the left knob marks where green ends,
+// the right knob where yellow ends. Left is 100% remaining, right is 0%.
+
+final class DualKnobSlider: NSView {
+    var target: AnyObject?
+    var action: Selector?
+    var showsUsed = false { didSet { needsDisplay = true } }
+
+    private var _warn = 67
+    private var _crit = 34
+    private var draggingWarn = true
+
+    private let knobD: CGFloat = 16
+    private let trackH: CGFloat = 8
+    private let trackY: CGFloat = 10
+
+    var warnValue: Int {                      // where green ends
+        get { _warn }
+        set { _warn = min(max(newValue, _crit + 1), 95); needsDisplay = true }
+    }
+    var critValue: Int {                      // where yellow ends
+        get { _crit }
+        set { _crit = min(max(newValue, 5), _warn - 1); needsDisplay = true }
+    }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 280, height: 36) }
+
+    private var track: NSRect {
+        NSRect(x: knobD / 2, y: trackY, width: bounds.width - knobD, height: trackH)
+    }
+    private func x(for value: Int) -> CGFloat {
+        track.minX + track.width * CGFloat(100 - value) / 100
+    }
+    private func value(atX px: CGFloat) -> Int {
+        100 - Int((px - track.minX) / track.width * 100 + 0.5)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let t = track
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath(roundedRect: t, xRadius: trackH / 2, yRadius: trackH / 2).addClip()
+        // left→right: green warn…100, yellow crit…warn, red 0…crit
+        NSColor.systemGreen.setFill()
+        NSRect(x: t.minX, y: t.minY, width: x(for: _warn) - t.minX, height: trackH).fill()
+        NSColor.systemOrange.setFill()
+        NSRect(x: x(for: _warn), y: t.minY, width: x(for: _crit) - x(for: _warn), height: trackH).fill()
+        NSColor.systemRed.setFill()
+        NSRect(x: x(for: _crit), y: t.minY, width: t.maxX - x(for: _crit), height: trackH).fill()
+        NSGraphicsContext.current?.restoreGraphicsState()
+
+        for (value, active) in [(_warn, draggingWarn), (_crit, !draggingWarn)] {
+            let cx = x(for: value)
+            let knob = NSRect(x: cx - knobD / 2, y: trackY + trackH / 2 - knobD / 2,
+                              width: knobD, height: knobD)
+            NSColor.controlBackgroundColor.setFill()
+            NSBezierPath(ovalIn: knob).fill()
+            active ? NSColor.controlAccentColor.setStroke()
+                   : NSColor.separatorColor.setStroke()
+            let ring = NSBezierPath(ovalIn: knob)
+            ring.lineWidth = active ? 2 : 1
+            ring.stroke()
+            // Boundaries are stored as % remaining; in used mode show the complement.
+            let text = showsUsed ? "\(100 - value)% used" : "\(value)% left"
+            let label = NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: 8.5),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ])
+            label.draw(at: NSPoint(x: cx - label.size().width / 2, y: trackY + trackH + 4))
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        guard abs(p.y - (trackY + trackH / 2)) < 16 else { return }
+        draggingWarn = abs(p.x - x(for: _warn)) <= abs(p.x - x(for: _crit))
+        moveTo(p.x)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        moveTo(convert(event.locationInWindow, from: nil).x)
+    }
+
+    private func moveTo(_ px: CGFloat) {
+        let v = min(max(value(atX: px), 0), 100)
+        if draggingWarn { warnValue = v } else { critValue = v }
+        needsDisplay = true
+        if let a = action { NSApp.sendAction(a, to: target, from: self) }
+    }
+}
+
+// MARK: - Pace threshold slider
+// Same two-knob track, for the weekly pace multipliers: the left knob is
+// where green ends (100% = exactly on pace), the right where red starts.
+
+final class PaceSlider: NSView {
+    var target: AnyObject?
+    var action: Selector?
+
+    private var _warn = 100    // pace % where green ends
+    private var _crit = 200    // pace % where red starts
+    private var draggingWarn = true
+
+    private let knobD: CGFloat = 16
+    private let trackH: CGFloat = 8
+    private let trackY: CGFloat = 10
+    private let scaleMax = 300
+
+    var warnValue: Int {
+        get { _warn }
+        set { _warn = min(max(newValue, 50), _crit - 1); needsDisplay = true }
+    }
+    var critValue: Int {
+        get { _crit }
+        set { _crit = min(max(newValue, _warn + 1), scaleMax); needsDisplay = true }
+    }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 280, height: 36) }
+
+    private var track: NSRect {
+        NSRect(x: knobD / 2, y: trackY, width: bounds.width - knobD, height: trackH)
+    }
+    private func x(for value: Int) -> CGFloat {
+        track.minX + track.width * CGFloat(value) / CGFloat(scaleMax)
+    }
+    private func value(atX px: CGFloat) -> Int {
+        Int((px - track.minX) / track.width * CGFloat(scaleMax) + 0.5)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let t = track
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath(roundedRect: t, xRadius: trackH / 2, yRadius: trackH / 2).addClip()
+        NSColor.systemGreen.setFill()
+        NSRect(x: t.minX, y: t.minY, width: x(for: _warn) - t.minX, height: trackH).fill()
+        NSColor.systemOrange.setFill()
+        NSRect(x: x(for: _warn), y: t.minY, width: x(for: _crit) - x(for: _warn), height: trackH).fill()
+        NSColor.systemRed.setFill()
+        NSRect(x: x(for: _crit), y: t.minY, width: t.maxX - x(for: _crit), height: trackH).fill()
+        NSGraphicsContext.current?.restoreGraphicsState()
+
+        for (value, active) in [(_warn, draggingWarn), (_crit, !draggingWarn)] {
+            let cx = x(for: value)
+            let knob = NSRect(x: cx - knobD / 2, y: trackY + trackH / 2 - knobD / 2,
+                              width: knobD, height: knobD)
+            NSColor.controlBackgroundColor.setFill()
+            NSBezierPath(ovalIn: knob).fill()
+            active ? NSColor.controlAccentColor.setStroke()
+                   : NSColor.separatorColor.setStroke()
+            let ring = NSBezierPath(ovalIn: knob)
+            ring.lineWidth = active ? 2 : 1
+            ring.stroke()
+            let label = NSAttributedString(string: "\(value)%", attributes: [
+                .font: NSFont.systemFont(ofSize: 8.5),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ])
+            label.draw(at: NSPoint(x: cx - label.size().width / 2, y: trackY + trackH + 4))
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        guard abs(p.y - (trackY + trackH / 2)) < 16 else { return }
+        draggingWarn = abs(p.x - x(for: _warn)) <= abs(p.x - x(for: _crit))
+        moveTo(p.x)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        moveTo(convert(event.locationInWindow, from: nil).x)
+    }
+
+    private func moveTo(_ px: CGFloat) {
+        let v = min(max(value(atX: px), 0), scaleMax)
+        if draggingWarn { warnValue = v } else { critValue = v }
+        needsDisplay = true
+        if let a = action { NSApp.sendAction(a, to: target, from: self) }
     }
 }
 
@@ -272,13 +478,9 @@ final class SettingsPanelController: NSObject {
     var onChange: (() -> Void)?
     private var window: NSWindow?
     private let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let warnSlider = NSSlider(value: 67, minValue: 20, maxValue: 95, target: nil, action: nil)
-    private let critSlider = NSSlider(value: 34, minValue: 5, maxValue: 70, target: nil, action: nil)
-    private let warnLabel = NSTextField(labelWithString: "")
-    private let critLabel = NSTextField(labelWithString: "")
+    private let dualSlider = DualKnobSlider(frame: .zero)
+    private let paceSlider = PaceSlider(frame: .zero)
     private let refreshPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let resetCheck = NSButton(checkboxWithTitle: "Show reset times in the menu bar", target: nil, action: nil)
-    private let donutCheck = NSButton(checkboxWithTitle: "Donut indicators (ring fill = remaining)", target: nil, action: nil)
     private let loginCheck = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
 
     func show() {
@@ -299,20 +501,20 @@ final class SettingsPanelController: NSObject {
         modePopup.target = self
         modePopup.action = #selector(apply(_:))
 
-        for s in [warnSlider, critSlider] {
-            s.isContinuous = true
-            s.target = self
-            s.action = #selector(apply(_:))
-        }
+        dualSlider.warnValue = Settings.warnThreshold
+        dualSlider.critValue = Settings.critThreshold
+        dualSlider.target = self
+        dualSlider.action = #selector(apply(_:))
+
+        paceSlider.warnValue = Settings.paceWarn
+        paceSlider.critValue = Settings.paceCrit
+        paceSlider.target = self
+        paceSlider.action = #selector(apply(_:))
 
         refreshPopup.addItems(withTitles: ["Refresh every 1 min", "Refresh every 2 min", "Refresh every 5 min", "Refresh every 10 min"])
         refreshPopup.target = self
         refreshPopup.action = #selector(apply(_:))
 
-        for c in [resetCheck, donutCheck] {
-            c.target = self
-            c.action = #selector(apply(_:))
-        }
         loginCheck.target = self
         loginCheck.action = #selector(toggleLogin(_:))
 
@@ -325,11 +527,9 @@ final class SettingsPanelController: NSObject {
         }
         let stack = NSStackView(views: [
             row([NSTextField(labelWithString: "Display"), modePopup]),
-            row([NSTextField(labelWithString: "Warn at"), warnSlider, warnLabel]),
-            row([NSTextField(labelWithString: "Critical at"), critSlider, critLabel]),
+            row([NSTextField(labelWithString: "Colors"), dualSlider]),
+            row([NSTextField(labelWithString: "Weekly pace"), paceSlider]),
             refreshPopup,
-            resetCheck,
-            donutCheck,
             loginCheck,
             NSTextField(wrappingLabelWithString: "Key is read fresh from ZCode's config at every refresh.\nIt is never stored or logged by GLMUsage."),
         ])
@@ -338,8 +538,8 @@ final class SettingsPanelController: NSObject {
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         for v in stack.arrangedSubviews { v.translatesAutoresizingMaskIntoConstraints = false }
-        warnSlider.widthAnchor.constraint(equalToConstant: 150).isActive = true
-        critSlider.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        dualSlider.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        paceSlider.widthAnchor.constraint(equalToConstant: 280).isActive = true
         modePopup.widthAnchor.constraint(equalToConstant: 240).isActive = true
 
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
@@ -352,40 +552,31 @@ final class SettingsPanelController: NSObject {
 
     private func syncFromSettings() {
         modePopup.selectItem(at: Settings.mode == "used" ? 1 : 0)
-        warnSlider.integerValue = Settings.warnThreshold
-        critSlider.integerValue = Settings.critThreshold
+        dualSlider.showsUsed = Settings.mode == "used"
+        dualSlider.warnValue = Settings.warnThreshold
+        dualSlider.critValue = Settings.critThreshold
+        paceSlider.warnValue = Settings.paceWarn
+        paceSlider.critValue = Settings.paceCrit
         let intervals = [60, 120, 300, 600]
         let idx = intervals.firstIndex(of: Settings.refreshInterval) ?? 0
         refreshPopup.selectItem(at: idx)
-        resetCheck.state = Settings.showResetTimes ? .on : .off
-        donutCheck.state = Settings.donutMode ? .on : .off
         if #available(macOS 13.0, *) {
             loginCheck.isEnabled = true
             loginCheck.state = SMAppService.mainApp.status == .enabled ? .on : .off
         } else {
             loginCheck.isEnabled = false
         }
-        refreshSliderLabels()
-    }
-
-    private func refreshSliderLabels() {
-        warnLabel.stringValue = "≤ \(warnSlider.integerValue)% left"
-        critLabel.stringValue = "≤ \(critSlider.integerValue)% left"
     }
 
     @objc private func apply(_ sender: Any?) {
-        var warn = warnSlider.integerValue
-        var crit = critSlider.integerValue
-        if warn <= crit { warn = crit + 1 }
-        if crit >= warn { crit = warn - 1 }
         Settings.mode = modePopup.indexOfSelectedItem == 1 ? "used" : "remaining"
-        Settings.warnThreshold = min(warn, 95)
-        Settings.critThreshold = max(crit, 5)
+        dualSlider.showsUsed = Settings.mode == "used"
+        Settings.warnThreshold = dualSlider.warnValue
+        Settings.critThreshold = dualSlider.critValue
+        Settings.paceWarn = paceSlider.warnValue
+        Settings.paceCrit = paceSlider.critValue
         let intervals = [60, 120, 300, 600]
         Settings.refreshInterval = intervals[refreshPopup.indexOfSelectedItem]
-        Settings.showResetTimes = resetCheck.state == .on
-        Settings.donutMode = donutCheck.state == .on
-        refreshSliderLabels()
         onChange?()
     }
 
@@ -481,40 +672,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: rendering
 
-    private var isStale: Bool {
-        guard let s = snapshot else { return true }
-        return Date().timeIntervalSince(s.fetchedAt) > 15 * 60
-    }
-
-    private func segments(_ s: QuotaSnapshot) -> [(head: String, remaining: Int)] {
-        var out: [(String, Int)] = []
-        if let w = s.fiveHour { out.append((barHead(w), 100 - w.usedPct)) }
-        if let w = s.weekly { out.append((barHead(w), 100 - w.usedPct)) }
+    private func segments(_ s: QuotaSnapshot) -> [(head: String, remaining: Int, color: NSColor)] {
+        var out: [(String, Int, NSColor)] = []
+        if let w = s.fiveHour {
+            let rem = 100 - w.usedPct
+            out.append((barHead(w), rem, Settings.color(forRemaining: rem)))
+        }
+        if let w = s.weekly {
+            let rem = 100 - w.usedPct
+            out.append((barHead(w), rem, Settings.paceColor(usedPct: w.usedPct, weeklyReset: w.reset)))
+        }
         return out
     }
 
-    private func segText(_ seg: (head: String, remaining: Int)) -> String {
-        let shown = Settings.mode == "remaining" ? seg.remaining : 100 - seg.remaining
-        return "\(seg.head) \(shown)%"
-    }
-
-    // Head shown instead of the plain label when time info is on:
+    // Head shown under each donut: time until the window resets.
     // 5h window counts down ("4.9h"), weekly shows days ("6.1d").
     private func barHead(_ w: WindowUsage) -> String {
-        let head: String
-        if !Settings.showResetTimes {
-            head = w.label
-        } else if w.label == "5h" {
+        if w.label == "5h" {
             // Rolling window: count down to when quota starts returning.
             if let reset = w.reset, reset.timeIntervalSinceNow > 0 {
-                head = Fmt.compactDuration(reset)
-            } else {
-                head = w.label
+                return Fmt.compactDuration(reset)
             }
-        } else {
-            head = w.reset.map { Fmt.compactDuration($0, wholeDays: true) } ?? w.label
+            return w.label
         }
-        return head
+        return w.reset.map { Fmt.compactDuration($0, wholeDays: true) } ?? w.label
     }
 
     private func debugLog(_ message: String) {
@@ -535,29 +716,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let segs = segments(s)
-        if Settings.donutMode {
-            button.attributedTitle = NSAttributedString()
-            button.image = donutImage(segs: segs)
-            debugLog("DONUT heads=\(segs.map { $0.head }.joined(separator: ",")) remaining=\(segs.map { String($0.remaining) }.joined(separator: ",")) mode=\(Settings.mode)")
-        } else {
-            button.image = nil
-            let attr = NSMutableAttributedString()
-            let color: NSColor = isStale ? .secondaryLabelColor : .labelColor
-            for (i, seg) in segs.enumerated() {
-                if i > 0 {
-                    attr.append(attributed(" · ", color: .secondaryLabelColor))
-                }
-                attr.append(attributed(segText(seg), color: Settings.color(forRemaining: seg.remaining)))
-            }
-            if attr.length == 0 { attr.append(attributed("GLM –", color: color)) }
-            button.attributedTitle = attr
-            debugLog("BAR text='\(segs.map { segText($0) }.joined(separator: " · "))' colors=\(segs.map { colorName(Settings.color(forRemaining: $0.remaining)) }.joined(separator: ","))) mode=\(Settings.mode)")
-        }
+        button.attributedTitle = NSAttributedString()
+        button.image = donutImage(segs: segs)
+        debugLog("DONUT heads=\(segs.map { $0.head }.joined(separator: ",")) remaining=\(segs.map { String($0.remaining) }.joined(separator: ",")) mode=\(Settings.mode)")
         button.toolTip = tooltip(s)
-    }
-
-    private func colorName(_ c: NSColor) -> String {
-        c == .systemRed ? "red" : c == .systemOrange ? "orange" : c == .systemGreen ? "green" : "other"
     }
 
     private func attributed(_ text: String, color: NSColor) -> NSAttributedString {
@@ -573,7 +735,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lines.append("5h window: \(100 - w.usedPct)% left (\(w.usedPct)% used)" + (w.reset.map { " · resets " + Fmt.fullReset($0) } ?? ""))
         }
         if let w = s.weekly {
-            lines.append("Weekly: \(100 - w.usedPct)% left (\(w.usedPct)% used)" + (w.reset.map { " · resets " + Fmt.fullReset($0) } ?? ""))
+            var t = "Weekly: \(100 - w.usedPct)% left (\(w.usedPct)% used)"
+            if let p = Settings.pacePercent(usedPct: w.usedPct, weeklyReset: w.reset) { t += " · pace \(p)%" }
+            lines.append(t + (w.reset.map { " · resets " + Fmt.fullReset($0) } ?? ""))
         }
         if let ws = s.webSearch {
             lines.append("Web search: \(ws.used)/\(ws.total) used" + (ws.reset.map { " · resets " + Fmt.fullReset($0) } ?? ""))
@@ -599,13 +763,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(title)
 
         if let s {
-            func detail(_ name: String, _ w: WindowUsage) -> String {
+            func detail(_ name: String, _ w: WindowUsage, pace: Int? = nil) -> String {
                 var t = "\(name): \(w.usedPct)% used · \(100 - w.usedPct)% left"
+                if let p = pace { t += " · pace \(p)%" }
                 if let r = w.reset { t += " · resets \(Fmt.fullReset(r))" }
                 return t
             }
             if let w = s.fiveHour { let i = NSMenuItem(title: detail("5h window", w), action: nil, keyEquivalent: ""); i.isEnabled = false; menu.addItem(i) }
-            if let w = s.weekly { let i = NSMenuItem(title: detail("Weekly", w), action: nil, keyEquivalent: ""); i.isEnabled = false; menu.addItem(i) }
+            if let w = s.weekly {
+                let pace = Settings.pacePercent(usedPct: w.usedPct, weeklyReset: w.reset)
+                let i = NSMenuItem(title: detail("Weekly", w, pace: pace), action: nil, keyEquivalent: "")
+                i.isEnabled = false
+                menu.addItem(i)
+            }
             if let ws = s.webSearch {
                 var t = "Web search: \(ws.used)/\(ws.total) used"
                 if let r = ws.reset { t += " · resets \(Fmt.fullReset(r))" }
@@ -654,7 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: donut image
 
-    private func donutImage(segs: [(head: String, remaining: Int)]) -> NSImage {
+    private func donutImage(segs: [(head: String, remaining: Int, color: NSColor)]) -> NSImage {
         let d: CGFloat = 14
         let gap: CGFloat = 6
         let captionSpace: CGFloat = 10
@@ -673,7 +843,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Base ring in the health color (dim), so an empty meter never looks broken.
                 let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.25, dy: 1.25))
                 ring.lineWidth = 2.5
-                Settings.color(forRemaining: seg.remaining).withAlphaComponent(0.3).setStroke()
+                seg.color.withAlphaComponent(0.3).setStroke()
                 ring.stroke()
                 // Arc length follows the display mode; color always tracks % remaining.
                 let frac = Settings.mode == "used"
@@ -683,7 +853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // A full 360° appendArc collapses to zero length — stroke an oval instead.
                     let full = NSBezierPath(ovalIn: rect.insetBy(dx: 1.25, dy: 1.25))
                     full.lineWidth = 2.5
-                    Settings.color(forRemaining: seg.remaining).setStroke()
+                    seg.color.setStroke()
                     full.stroke()
                 } else if frac > 0.01 {
                     let arc = NSBezierPath()
@@ -694,7 +864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                   endAngle: 90 - 360 * frac, clockwise: true)
                     arc.lineWidth = 2.5
                     arc.lineCapStyle = .round
-                    Settings.color(forRemaining: seg.remaining).setStroke()
+                    seg.color.setStroke()
                     arc.stroke()
                 }
                 let cs = captions[i].size()
