@@ -39,20 +39,32 @@ API key as Bearer token. Both response schemas are handled: legacy
 by unit/number (3×5h rolling, 6×1 week), not by `type`. `nextResetTime` is
 epoch milliseconds.
 
-## Where the key comes from
+## Where the credential comes from
 
 Read fresh from disk on **every** refresh, in memory only — re-login safe,
 never stored, logged, or written by this app. Resolution order:
 
-1. `~/.zcode/v2/credentials.json`, entry key ending `:api-key`
+1. The OAuth access token ZCode itself authenticates with:
+   `~/.zcode/v2/credentials.json` → `oauth:zai:access_token`, value
+   `enc:v2:os:<key-id>:<iv>.<tag>.<ct>` (base64url parts). The AES-256-GCM
+   key is the base64url text of the login-Keychain generic password with
+   service **"ZCode Credential Encryption"**. Survives re-login and token
+   refresh: the CLI rewrites the token, the keychain key stays.
+2. `~/.zcode/v2/credentials.json`, entry key ending `:api-key`
    (`enc:v1:` AES-256-GCM, SHA-256 of
    `zcode-credential-fallback:<platform>:<home>:<user>` — override with
    `ZCODE_CREDENTIAL_SECRET`).
-2. `~/.zcode/cli/config.json` → `provider["builtin:zai-coding-plan"].options.apiKey`
-   or `provider.zai.options.apiKey` (this machine's case).
+3. `~/.zcode/cli/config.json` → `provider["builtin:zai-coding-plan"].options.apiKey`
+   or `provider.zai.options.apiKey`.
 
-If neither exists: paste the key from https://z.ai/manage-apikey/apikey-list
-into ZCode's config, or extend `Credentials.resolveApiKey()` (e.g. Keychain).
+If the OAuth token exists but can't be resolved (Keychain denied or the
+keychain item replaced), the app reports that instead of silently falling
+back to stale static keys. First launch may show one Keychain prompt —
+approve it so the app can read the token. Never hand-edit these stores:
+ZCode treats external writes as tampering and forces a re-login (see
+LESSONS.md 2026-12-20). If nothing resolves: `zcode login` to refresh the
+OAuth token, or paste a key from https://z.ai/manage-apikey/apikey-list
+into ZCode's config.
 
 ## Verification tools
 

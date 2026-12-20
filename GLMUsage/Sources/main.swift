@@ -2,11 +2,13 @@
 // Shows the 5-hour rolling window and the weekly window as donut rings
 // (ring fill follows remaining or used %), with reset countdown captions,
 // threshold colors, and a settings window.
-// The API key is resolved at runtime from ZCode's local config and never
-// written anywhere by this app.
+// The credential is resolved at runtime from ZCode's local stores — the
+// OAuth access token the CLI itself authenticates with, or a static API
+// key as fallback — and is never written anywhere by this app.
 
 import AppKit
 import CryptoKit
+import Security
 import ServiceManagement
 
 // MARK: - Model
@@ -34,6 +36,7 @@ struct QuotaSnapshot {
 enum FetchError: LocalizedError {
     case noKey
     case decryptFailed
+    case oauth(String)
     case http(Int)
     case api(String)
     case badResponse
@@ -42,6 +45,7 @@ enum FetchError: LocalizedError {
         switch self {
         case .noKey: return "No ZCode API key found (looked in ~/.zcode/v2/credentials.json and ~/.zcode/cli/config.json)"
         case .decryptFailed: return "Could not decrypt the stored credential"
+        case .oauth(let why): return "ZCode OAuth token unreadable: \(why)"
         case .http(let code): return "HTTP \(code) from api.z.ai"
         case .api(let msg): return "API said: \(msg)"
         case .badResponse: return "Unexpected response shape from api.z.ai"
@@ -54,6 +58,22 @@ enum FetchError: LocalizedError {
 enum Credentials {
     static func resolveApiKey() throws -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser
+
+        // Path 0 (what ZCode itself authenticates with since Nov 2026): OAuth
+        // access token in credentials.json, enc:v2:os: — AES-256-GCM under a
+        // random key held in the login Keychain. Survives re-login and token
+        // refresh: the CLI rewrites the token, the keychain key stays.
+        var oauthNote: String?
+        if let obj = jsonObject(at: home.appendingPathComponent(".zcode/v2/credentials.json")),
+           let raw = obj["oauth:zai:access_token"] as? String, raw.hasPrefix("enc:v2:") {
+            do {
+                return try resolveOAuthToken(raw)
+            } catch let e as FetchError {
+                oauthNote = e.errorDescription
+            } catch {
+                oauthNote = String(describing: error)
+            }
+        }
 
         // Path 1 (handoff spec): ~/.zcode/v2/credentials.json, key ending ":api-key", enc:v1
         if let obj = jsonObject(at: home.appendingPathComponent(".zcode/v2/credentials.json")) {
@@ -73,7 +93,51 @@ enum Credentials {
                 }
             }
         }
+        if let note = oauthNote { throw FetchError.oauth(note) }
         throw FetchError.noKey
+    }
+
+    // ZCode CLI OAuth token: `enc:v2:os:<key-id>:<iv>.<tag>.<ct>` with base64url
+    // parts. The AES-256 key is the base64url text of the generic password with
+    // service "ZCode Credential Encryption" in the user's login Keychain.
+    // Only the os: source is supported; env:-sourced credentials fall through
+    // to the static-key paths.
+    private static func resolveOAuthToken(_ raw: String) throws -> String {
+        func fail(_ why: String) throws -> Never { throw FetchError.oauth(why) }
+        let head = raw.dropFirst("enc:v2:".count).split(separator: ":", maxSplits: 2)
+        guard head.count == 3, head[0] == "os" else {
+            try fail("unsupported credential source (enc:v2:\(head.first ?? "?"))")
+        }
+        let parts = head[2].split(separator: ".").map { Data(base64URLEncoded: String($0)) }
+        guard parts.count == 3, let iv = parts[0], let tag = parts[1], let ct = parts[2] else {
+            try fail("malformed enc:v2:os: payload")
+        }
+        guard let keyData = keychainSecret() else {
+            try fail("login Keychain item \"ZCode Credential Encryption\" unreadable (denied or missing)")
+        }
+        let key = SymmetricKey(data: keyData)
+        guard let box = try? AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: iv), ciphertext: ct, tag: tag),
+              let plain = try? AES.GCM.open(box, using: key) else {
+            try fail("token did not decrypt with the keychain key")
+        }
+        let token = String(decoding: plain, as: UTF8.self)
+        if token.isEmpty { try fail("token decrypted empty") }
+        return token
+    }
+
+    private static func keychainSecret() -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "ZCode Credential Encryption",
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnData as String: true,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return Data(base64URLEncoded: text)
     }
 
     private static func jsonObject(at url: URL) -> [String: Any]? {

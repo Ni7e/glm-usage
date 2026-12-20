@@ -2,6 +2,30 @@
 
 Operational notes from debugging GLMUsage in the wild. Newest first.
 
+## 2026-12-20 — "models stopped responding" after hand-editing credential stores
+
+**Symptom.** Minutes after deleting the two dead `:api-key` entries from
+`~/.zcode/v2/credentials.json` (plus the dead `apiKey` options from legacy
+`config.json`), the CLI lost auth and forced a browser re-login.
+
+**What actually happened.** ZCode tracks credential-file state
+(`oauth:session_revision` appeared in credentials.json after re-login). An
+external write the CLI didn't make — even a semantically harmless deletion
+of provably-dead keys — reads as tampering and invalidates the session.
+Re-login rewrites the file (config.json grew ~2 KB) and does **not** re-add
+the deleted entries.
+
+**Takeaways.**
+
+- Never hand-edit `~/.zcode/v2/credentials.json` or `~/.zcode/cli/config.json`.
+  The OAuth-first resolution (path 0) makes dead-key cleanup unnecessary:
+  a dead fallback key can't bite through a working OAuth path.
+- Pre-edit backups are one-way: restoring `credentials.json` after a
+  re-login would clobber the fresh token. Leave both files to the CLI.
+- The OAuth token still decrypts with the same Nov-24 keychain key after
+  re-login — the keychain item survives re-login, only the token rotates.
+  Verified: `--dump` returned live quota immediately after re-login.
+
 ## 2026-11-11 — "stopped working" after an API key change
 
 **Symptom.** Menu bar showed `API said: 身份验证失败。` ("authentication
@@ -40,5 +64,6 @@ failed") on one Mac; the other Mac's item went stale/wedged.
   `killall GLMUsage && open -a GLMUsage`.
 
 **Takeaway.** `--dump` on every machine, compare which source each one
-resolves; rotate keys in *all* stores (credentials.json **and**
-config.json), or delete the dead fallback key so it can't bite later.
+resolves. ~~Rotate keys in *all* stores, or delete the dead fallback key~~ —
+superseded 2026-12-20: do not hand-edit the stores at all; OAuth-first
+resolution makes dead fallback keys harmless.
